@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "packageManager": "bun@1.4.2",
+  "packageManager": "bun@1.5.0",
   "description": "Phase-0 web viewer: Gaussian splat (Spark) + optional glTF structure, in the scene frame",
   "scripts": {
     "dev": "vite",
@@ -11,12 +11,12 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@sparkjsdev/spark": "^2.3.1",
-    "three": "^0.186.1"
+    "@sparkjsdev/spark": "^2.5.0",
+    "three": "^0.188.0"
   },
   "devDependencies": {
-    "@types/three": "^0.186.0",
-    "typescript": "^7.0.2",
-    "vite": "^8.3.3"
+    "@types/three": "^0.188.0",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6"
   }
 }

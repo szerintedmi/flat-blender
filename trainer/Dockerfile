@@ -7,7 +7,7 @@
 #
 # The devel base is needed for nvcc: gsplat's CUDA kernels are compiled here, once, without a GPU. cuDNN
 # comes with the torch wheel (nvidia-cudnn-cu12), so the plain devel tag is enough.
-FROM nvidia/cuda:12.8.1-devel-ubuntu24.04
+FROM nvidia/cuda:12.8.2-devel-ubuntu24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 # git: gsplat is a git dependency. libgl1/libegl1/libgomp1/libglib2.0-0/libusb-1.0-0: Open3D and OpenCV load
@@ -18,7 +18,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 # uv, pinned to the version that wrote uv.lock.
-RUN curl -LsSf https://astral.sh/uv/0.12.23/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh
+RUN curl -LsSf https://astral.sh/uv/0.14.0/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh
 
 # Python 3.12 managed by uv, the environment at a fixed path outside the project so `PATH` can point at it.
 # Modal runs its functions with the `python` it finds on PATH, i.e. this environment's.
@@ -63,9 +63,9 @@ RUN python -c "import lpips; lpips.LPIPS(net='alex', verbose=False)" \
 # xformers stays out (DINOv2's SwiGLU falls back to plain torch).
 RUN uv pip freeze --python /opt/venv/bin/python | grep -v ' @ ' > /tmp/pins.txt \
     && uv pip install --python /opt/venv/bin/python -c /tmp/pins.txt \
-        einops==0.8.2 huggingface-hub==2.1.1 safetensors==0.8.0 omegaconf==2.3.1 addict==2.4.0 \
-        moviepy==1.0.3 matplotlib==3.11.2 pycolmap==4.2.1 trimesh==5.1.1 \
-    && uv pip install --python /opt/venv/bin/python --no-deps evo==1.37.1 \
+        einops==0.8.2 huggingface-hub==2.8.0 safetensors==0.8.0 omegaconf==2.4.0 addict==2.4.0 \
+        moviepy==1.0.3 matplotlib==3.11.2 pycolmap==4.2.1 trimesh==5.2.6 \
+    && uv pip install --python /opt/venv/bin/python --no-deps evo==1.38.3 \
         "git+https://github.com/ByteDance-Seed/Depth-Anything-3@3d835ec" \
     && rm /tmp/pins.txt
 
