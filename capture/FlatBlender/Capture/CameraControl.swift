@@ -56,9 +56,7 @@ final class CameraControl: @unchecked Sendable {
             meteredDurationS: meteredDuration, meteredISO: Double(meteredISO), minISO: Double(format.minISO),
             maxISO: Double(format.maxISO), minDurationS: format.minExposureDuration.seconds,
             maxDurationS: format.maxExposureDuration.seconds, mode: mode)
-        var duration = CMTime(seconds: choice.durationS, preferredTimescale: 1_000_000)
-        if duration < format.minExposureDuration { duration = format.minExposureDuration }
-        if duration > format.maxExposureDuration { duration = format.maxExposureDuration }
+        let duration = Self.clamped(choice.durationS, to: format)
         let iso = min(max(Float(choice.iso), format.minISO), format.maxISO)
 
         let maxGain = device.maxWhiteBalanceGain
@@ -100,6 +98,11 @@ final class CameraControl: @unchecked Sendable {
         return format.minISO...format.maxISO
     }
 
+    private static func clamped(_ seconds: Double, to format: AVCaptureDevice.Format) -> CMTime {
+        let duration = CMTime(seconds: seconds, preferredTimescale: 1_000_000)
+        return min(max(duration, format.minExposureDuration), format.maxExposureDuration)
+    }
+
     /// Re-applies values from an earlier `lock()` (ARKit re-running the configuration resets them), so the
     /// next room's session keeps the same exposure, white balance and focus.
     @MainActor
@@ -108,8 +111,11 @@ final class CameraControl: @unchecked Sendable {
         try device.lockForConfiguration()
         defer { device.unlockForConfiguration() }
         if let d = c.exposureDurationS, let iso = c.iso, device.isExposureModeSupported(.custom) {
+            // Out of the format's range (rounding is enough) raises an Objective-C exception, i.e. a crash.
+            let format = device.activeFormat
             device.setExposureModeCustom(
-                duration: CMTime(seconds: d, preferredTimescale: 1_000_000), iso: Float(iso), completionHandler: nil)
+                duration: Self.clamped(d, to: format), iso: min(max(Float(iso), format.minISO), format.maxISO),
+                completionHandler: nil)
         }
         if let wb = c.whiteBalance, device.isWhiteBalanceModeSupported(.locked) {
             let gains = AVCaptureDevice.WhiteBalanceGains(redGain: Float(wb.red), greenGain: Float(wb.green), blueGain: Float(wb.blue))

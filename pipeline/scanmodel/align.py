@@ -32,7 +32,7 @@ import numpy as np
 from shapely import Polygon, contains_xy
 from shapely.ops import unary_union
 
-from .io import VideoReader, iter_jsonl_lines, read_confidence, read_depth
+from .io import VideoReader, iter_raw_lines, read_confidence, read_depth
 from .models import bundle as b
 from .models.common import F64, mat
 from .models.derived import PosedImage
@@ -435,7 +435,7 @@ def anchor_moves(
             continue
         to_scene = np.linalg.inv(s2f)
         skip = (dropped or {}).get(raw, [])
-        for _, line in iter_jsonl_lines(path):
+        for _, line in iter_raw_lines(path):
             ev = b.AnchorEvent.model_validate_json(line)
             if any(t0 <= ev.t <= t1 for t0, t1 in skip):
                 continue

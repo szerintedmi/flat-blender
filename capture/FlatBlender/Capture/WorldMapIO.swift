@@ -42,11 +42,13 @@ enum WorldMapError: LocalizedError {
     case unavailable
     case unreadable
     case timedOut
+    case repositioning
 
     var errorDescription: String? {
         switch self {
         case .unavailable: "ARKit has no world map yet (walk around a little more)."
         case .unreadable: "The world map file could not be read."
+        case .repositioning: "ARKit was interrupted and hasn't found its position again. Go back to where you were, look around slowly, then retry."
         case .timedOut: "ARKit did not deliver the world map within 30 s."
         }
     }

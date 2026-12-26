@@ -79,8 +79,14 @@ public enum ExposurePolicy {
     /// mains, k/120 s on 60 Hz. A metered shutter within ~1 % of k/100 s (k ≥ 1) suggests 50 Hz flicker, of
     /// k/120 s 60 Hz. Nil when neither matches, or both do (k/20 s: 1/20 s, 1/10 s, …; can't tell). Scan 4
     /// metered exactly 0.010002 s (1/100 s) at ISO 258 under LED light on UK mains.
-    public static func suspectedFlicker(meteredDurationS d: Double, tolerance: Double = flickerTolerance) -> FlickerMains? {
+    ///
+    /// `longestS`: the longest shutter the frame rate allows (1/60 s at 60 fps). Auto exposure at that limit only
+    /// means a dark room (1/60 s is also 2/120 s), so it says nothing about flicker: nil.
+    public static func suspectedFlicker(
+        meteredDurationS d: Double, longestS: Double? = nil, tolerance: Double = flickerTolerance
+    ) -> FlickerMains? {
         guard d.isFinite, d > 0 else { return nil }
+        if let longestS, d >= longestS * (1 - tolerance) { return nil }
         func matches(_ hz: Double) -> Bool {
             let k = (d * hz).rounded()
             return k >= 1 && abs(d - k / hz) <= tolerance * k / hz

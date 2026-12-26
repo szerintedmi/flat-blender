@@ -85,10 +85,10 @@ simulator won't capture anything.
     `shutter_mode`; Settings › Camera can fix the shutter at 1/100 s or 1/120 s instead) → **Record** (auto
     stills) → **Next room** (scan sessions) → **Finish** (scan sessions: offers the closing lap). Texture
     sessions have a shutter button instead of Record. **Discard** (before recording) deletes the folder. The
-    exposure control works only before recording. Metering and locking play a tone. Locked shows green
+    exposure control works only before recording (Relock also during it). Metering and locking play a tone. Locked shows green
     **Locked** with shutter and ISO (tap to meter again). When ARKit resets the lock (a configuration re-run) the
     app puts the same values back at once (counted in the notes as "camera lock reset by ARKit N×"); only if that
-    fails does the orange **Relock** appear, and its tap re-applies the same values (0.4.0 re-locked from whatever
+    fails does the orange **Relock** appear (the app keeps retrying every 2 s), and its tap re-applies the same values (0.4.0 re-locked from whatever
     auto exposure showed then).
   - **Flicker prompt at Lock** (0.4.0): if the metered shutter is within ~1 % of k/100 s (or k/120 s), auto
     exposure has most likely settled on whole flicker periods of LED/fluorescent light on 50 Hz (60 Hz) mains
@@ -97,7 +97,14 @@ simulator won't capture anything.
     shutter mode (this session, the next rooms, and Settings) and re-locks from the same metered exposure;
     **Keep 1/240 s** keeps the lock. Never switched automatically. `session.json` `camera`:
     `flicker_suspected` (`50hz`/`60hz`, any mode) and `flicker_prompt` (`shown` = never answered, `accepted`,
-    `declined`).
+    `declined`). A metered shutter at the frame rate's limit (1/60 s at 60 fps) is just a dark room: no prompt.
+  - **Interruptions** (app switch, call): ARKit is asked to relocalise, and recording, stills and anchors pause
+    until tracking has been normal again for 0.5 s (orange "Paused" panel; go back to where you were). Next room
+    and the lap wait for it too. The notes count them.
+  - **Recording stopped** (red panel): the video or `frames.jsonl` could not be written any more (disk full,
+    encoder interrupted). Nothing more of that room is saved; Next room or Finish keeps what there is.
+    Depth maps that fail to write are counted in the HUD ("Not saved") and the notes.
+  - A texture session whose world map can't be loaded doesn't start: only Discard.
   - Position gate: Record and the shutter stay disabled until the session has its bearings (relocalised
     against the loaded world map, and tracking normal). An orange "Finding position… m:ss" panel shows
     while ARKit relocalises (with help after 30 s), a chime and a green "Position found" when it does, and
@@ -186,7 +193,8 @@ simulator won't capture anything.
     before, 4–12 low), stills, doorway sweeps, anchors, lock resets, still latency median/max, high-res frames
     with depth, peak thermal state), a `timing …` line (see "Timing") and, in the first session, a `startup …`
     line (seconds from Start to the world map loaded, RoomPlan started, our configuration, first frame,
-    tracking normal). World map and mesh files are written off the main thread.
+    tracking normal). World map and mesh files are written off the main thread. Saving asks iOS for background
+    time (~30 s), but keep the app open: ARKit can't save the world map in the background.
 - **Settings**. Shutter at Lock: Sharp (1/240 s, default), Flicker-safe 50 Hz (1/100 s), Flicker-safe 60 Hz
   (1/120 s). Under LED/fluorescent light on 50 Hz mains (UK/EU), if stills or video show horizontal bands,
   switch to Flicker-safe 50 Hz (the lock offers it when the metering points to flicker). RoomPlan on/off (default
@@ -201,7 +209,7 @@ The Files app shows the bundles under *On My iPad › FlatBlender › Projects*.
 | File | Written by | Notes |
 |---|---|---|
 | `session.json` | `CaptureEngine` | At start (no `ended_at`), after Lock, after each doorway sweep, and at Finish. `type` `scan`, `lap` or `texture`. `world_map_in` = session id of the loaded map, or of the session this one continued (Next room, lap), `world_map_out` = this session id when `worldmap.arworldmap` was saved. `continued_from` (app 0.5+, optional) = the session whose ARSession this one continued without a restart (Next room, closing lap): same frame, one trajectory however long the pause before Record. `sweeps` = `[{t0, t1}]` (ARFrame timestamps; may be missing in older files = `[]`). Warnings go to `notes`. |
-| `video.mov` | `StreamRecorder` | HEVC at 0.3 bit/px (~50 Mbit/s at 1920×1440@60, ~3.7 GB per 10 min), every ARFrame's `capturedImage` (copied out of ARKit's pool first), PTS = `ARFrame.timestamp`, no B-frame reordering, 2 s movie fragments (crash-safe). |
+| `video.mov` | `StreamRecorder` | HEVC at 0.3 bit/px (~50 Mbit/s at 1920×1440@60, ~3.7 GB per 10 min), every ARFrame's `capturedImage` (copied out of ARKit's pool first), PTS = `ARFrame.timestamp`, no B-frame reordering, 2 s movie fragments (crash-safe: ingest leaves out the `frames.jsonl` lines after the last one). |
 | `frames.jsonl` | `StreamRecorder` | One line per frame **in video.mov**: `idx` = index in the movie. Frames dropped under back-pressure get neither a video frame nor a line, so `idx` always matches. Intrinsics at video resolution, `tracking`, `exposure` (duration, offset, ISO). |
 | `depth/NNNNNN.png`, `confidence/NNNNNN.png` | `StreamRecorder` | Every Nth recorded frame, named by that frame's `idx`. 16-bit mm (0 = no data), 8-bit 0/1/2. |
 | `stills/NNNNNN.jpg`, `stills.jsonl` | `StillRecorder` | `captureHighResolutionFrame`, JPEG q0.95, ids from 1. Intrinsics at still resolution, pose, tracking, exposure, WB gains, `nearest_frame`, `gravity`, `motion` (angular speed, speed, predicted blur at still resolution). Source `auto` (StillTrigger) in scan and lap sessions, `texture` in texture sessions (`tap` only in bundles from app < 0.4). App < 0.4 also wrote `sharpness`, `motion.frame_sharpness`/`median_sharpness` and `flagged_blurry` (still optional in the models, so old bundles validate). Auto stills only while recording (so every still has a `nearest_frame`, and ingest needs frames for AR sessions). |

@@ -8,6 +8,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 from pydantic import BaseModel
+from pydantic_core import from_json
 
 from .models import bundle as b
 from .models.common import F64
@@ -19,11 +20,38 @@ def read_jsonl[M: BaseModel](path: Path, model: type[M]) -> list[M]:
     return [model.model_validate_json(line) for line in path.read_text().splitlines() if line.strip()]
 
 
-def iter_jsonl_lines(path: Path) -> Iterator[tuple[int, str]]:
-    with path.open() as f:
-        for n, line in enumerate(f, 1):
-            if line.strip():
-                yield n, line
+def _cut_off(line: str) -> bool:
+    """`line` is valid JSON up to where it ends too early (not a complete or malformed one). By the strict
+    parser's error: `allow_partial` also accepts malformed JSON."""
+    try:
+        from_json(line)
+    except ValueError as e:
+        return str(e).startswith("EOF while parsing")
+    return False
+
+
+def iter_raw_lines(
+    path: Path, on_cut_off: Callable[[int], None] | None = None
+) -> Iterator[tuple[int, bytes]]:
+    """Numbered lines of a bundle's JSONL file. The app can die (or the disk fill up) while it writes the last
+    line: that one is left out, and its number goes to `on_cut_off`. Every reader of raw files goes through
+    here, so that later stages accept what ingest accepted; our own outputs are read strictly (`read_jsonl`)."""
+    with path.open("rb") as f:
+        for n, raw in enumerate(f, 1):
+            if not raw.strip():
+                continue
+            if not raw.endswith(b"\n") and _cut_off(raw.decode(errors="replace")):
+                if on_cut_off:
+                    on_cut_off(n)
+                return
+            yield n, raw  # bytes: the model reports invalid UTF-8 like any other bad line
+
+
+def read_raw_jsonl[M: BaseModel](path: Path, model: type[M]) -> list[M]:
+    """A bundle's JSONL file (see `iter_raw_lines`)."""
+    if not path.is_file():
+        return []
+    return [model.model_validate_json(line) for _, line in iter_raw_lines(path)]
 
 
 def write_jsonl(path: Path, items: Iterable[BaseModel]) -> int:
@@ -92,8 +120,8 @@ def load_bundle(d: Path) -> Bundle:
     return Bundle(
         dir=d,
         session=session,
-        frames=read_jsonl(d / b.FRAMES_FILE, b.Frame),
-        stills=read_jsonl(d / b.STILLS_FILE, b.Still),
+        frames=read_raw_jsonl(d / b.FRAMES_FILE, b.Frame),
+        stills=read_raw_jsonl(d / b.STILLS_FILE, b.Still),
     )
 
 
@@ -128,6 +156,15 @@ class VideoReader:
 
     def frame_count(self) -> int:
         return int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
+
+    def count_readable(self) -> int:
+        """Frames that really decode, by reading to the end (minutes for a long video; use a fresh reader). For
+        movies cut off by a crash: their header may cover only the first fragment, or more than was written."""
+        n = self.next_idx
+        while self.cap.grab():
+            n += 1
+        self.next_idx = n
+        return n
 
     def size(self) -> tuple[int, int]:
         return int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))

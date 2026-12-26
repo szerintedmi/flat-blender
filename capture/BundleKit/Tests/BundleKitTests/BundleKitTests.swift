@@ -381,6 +381,12 @@ private func decodeGray(_ png: Data) throws -> (width: Int, height: Int, bits: I
         #expect(f(1.0 / 20) == nil && f(1.0 / 10) == nil)
         #expect(f(0) == nil && f(.nan) == nil && f(-0.01) == nil)
     }
+
+    @Test func noFlickerAtTheFrameRatesLongestShutter() {
+        func f(_ d: Double) -> FlickerMains? { ExposurePolicy.suspectedFlicker(meteredDurationS: d, longestS: 1.0 / 60) }
+        #expect(f(1.0 / 60) == nil && f(0.016666) == nil)  // a dark room at 60 fps, not 2/120 s
+        #expect(f(1.0 / 120) == .hz60 && f(0.010002) == .hz50)  // shorter ones still count
+    }
 }
 
 @Suite struct StageTimerTests {

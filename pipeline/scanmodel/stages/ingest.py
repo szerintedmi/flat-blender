@@ -20,7 +20,7 @@ from pydantic import ValidationError
 from ..checks import EXCURSION_MAX_S, depth_consistency, excursions, pose_jumps, settled_from
 from ..config import rel
 from ..geom import arkit_to_pipeline, is_rigid
-from ..io import Bundle, VideoReader, iter_jsonl_lines, write_json, write_jsonl
+from ..io import Bundle, VideoReader, iter_raw_lines, write_json, write_jsonl
 from ..models import bundle as b
 from ..models.common import mat, to_mat4
 from ..models.derived import DroppedFrames, IngestReport, PosedImage
@@ -32,12 +32,12 @@ class IngestError(RuntimeError):
 
 
 def _parse_lines[M: b.Frame | b.Still | b.AnchorEvent](
-    path: Path, model: type[M], errors: list[str]
+    path: Path, model: type[M], errors: list[str], warnings: list[str]
 ) -> list[M]:
     out: list[M] = []
     if not path.is_file():
         return out
-    for n, line in iter_jsonl_lines(path):
+    for n, line in iter_raw_lines(path, lambda n: warnings.append(f"{path.name}:{n}: cut off, left out")):
         try:
             out.append(model.model_validate_json(line))
         except ValidationError as e:
@@ -101,6 +101,12 @@ def _kept[T: b.Frame | b.Still](images: list[T], dropped: list[DroppedFrames]) -
     return [im for im in images if not out(im)] if dropped else images
 
 
+def _cut_off(session: b.Session) -> bool:
+    """The recording ended without a finished video: the app died (no `ended_at`), or the video writer failed
+    (the app notes "stream: ...")."""
+    return session.ended_at is None or "stream: " in (session.notes or "")
+
+
 def check_bundle(
     d: Path, drop_frames: list[tuple[int, int]] | None = None
 ) -> tuple[IngestReport, Bundle | None]:
@@ -113,10 +119,33 @@ def check_bundle(
     except (OSError, ValidationError) as e:
         return IngestReport(session=d.name, raw_dir=rel(d), ok=False, errors=[f"session.json: {e}"]), None
 
-    frames = _parse_lines(d / b.FRAMES_FILE, b.Frame, errors)
-    stills = _parse_lines(d / b.STILLS_FILE, b.Still, errors)
-    anchors = _parse_lines(d / b.ANCHORS_FILE, b.AnchorEvent, errors)
+    frames = _parse_lines(d / b.FRAMES_FILE, b.Frame, errors, warnings)
+    stills = _parse_lines(d / b.STILLS_FILE, b.Still, errors, warnings)
+    anchors = _parse_lines(d / b.ANCHORS_FILE, b.AnchorEvent, errors, warnings)
     counts |= {"frames": len(frames), "stills": len(stills), "anchor_events": len(anchors)}
+    video = d / b.VIDEO_FILE
+    if video.is_file() and frames:
+        n_video: int | None = None
+        try:
+            reader = VideoReader(video)
+            n_video = reader.count_readable() if _cut_off(session) else reader.frame_count()
+            reader.close()
+            counts["video_frames"] = n_video
+        except FileNotFoundError:
+            pass
+        last = max(f.idx for f in frames)
+        if n_video is None or (n_video == 0 and _cut_off(session)):
+            errors.append("video.mov can't be read (the app stopped before its first fragment?)")
+        elif n_video and last >= n_video:
+            if _cut_off(session):
+                # The video is playable up to its last 2 s fragment; frames.jsonl went on to the last frame.
+                kept = [f for f in frames if f.idx < n_video]
+                warnings.append(
+                    f"recording cut off: last {len(frames) - len(kept)} frames left out (not in video.mov)"
+                )
+                frames = kept
+            else:
+                errors.append(f"frame idx {last} beyond video length {n_video}")
     if session.sweeps:
         counts["sweeps"] = len(session.sweeps)
     is_ar = session.type != b.SessionType.ULTRAWIDE
@@ -206,16 +235,8 @@ def check_bundle(
 
     if is_ar and not stills:
         warnings.append("no stills (textures and splat will use video frames only)")
-    video = d / b.VIDEO_FILE
     if session.type == b.SessionType.SCAN and not video.is_file():
         warnings.append("no video.mov (splat stage will have stills only)")
-    elif video.is_file() and frames:
-        reader = VideoReader(video)
-        n_video = reader.frame_count()
-        reader.close()
-        counts["video_frames"] = n_video
-        if n_video and int(idx.max()) >= n_video:
-            errors.append(f"frame idx {int(idx.max())} beyond video length {n_video}")
 
     # Stills.
     frame_idx = set(idx.tolist())

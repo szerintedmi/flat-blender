@@ -71,6 +71,8 @@ struct CaptureView: View {
                 }
             }
             Button("Cancel", role: .cancel) {}
+        } message: {
+            if engine.hasStills { Text("This deletes the stills taken in this session. Finish keeps them.") }
         }
         .confirmationDialog("Closing lap (recommended)", isPresented: $askLap, titleVisibility: .visible) {
             Button("Start lap") { engine.startLap() }
@@ -85,6 +87,7 @@ struct CaptureView: View {
     private var hint: String? {
         switch engine.phase {
         case .ready where !engine.positioned: nil  // PositionStatus explains
+        case .recording where engine.repositioning || engine.recordingFailure != nil: nil  // their panels explain
         case .ready where engine.request.type == .texture: "Tap the shutter for close-ups"
         case .ready where engine.request.type == .lap: "Record, then walk back through every room to the start"
         case .ready where engine.cameraState == .metering: nil  // the metering panel explains
@@ -98,7 +101,19 @@ struct CaptureView: View {
     // MARK: Banners
 
     @ViewBuilder private var banners: some View {
-        PositionStatus(engine: engine)
+        if let failure = engine.startFailure {
+            Label(failure, systemImage: "exclamationmark.octagon.fill").font(.headline).pill(.red)
+        } else {
+            PositionStatus(engine: engine)
+        }
+        if let failure = engine.recordingFailure, engine.phase == .recording {
+            VStack(alignment: .leading, spacing: 6) {
+                Label("Recording stopped", systemImage: "exclamationmark.octagon.fill").font(.title3.bold())
+                Text("Nothing more of this room is being saved. Finish\(engine.request.type == .scan ? " or Next room" : "") keeps what was recorded so far; then scan it again.")
+                Text(failure).font(.caption)
+            }
+            .pill(.red)
+        }
         #if DEBUG
         // Scan 4 (0.3.0 (6)) ran a Debug build: per-pixel code ~300x slower, stills took 2-6 s to save.
         Banner(text: "Debug build: per-pixel work runs ~300x slower. Scan with a Release build (the scheme's Run default).", color: .orange)
@@ -110,7 +125,7 @@ struct CaptureView: View {
             MeteringPanel(progress: engine.meterProgress)
         }
         if engine.cameraState == .lockLost {
-            Banner(text: "Camera lock was reset (configuration re-run). Tap Relock: it puts the same exposure back.", color: .red)
+            Banner(text: "Camera lock was reset . Tap Relock: it puts the same exposure back.", color: .red)
         }
         if let mains = engine.flickerPrompt, engine.phase == .ready, engine.cameraState == .locked {
             FlickerPromptPanel(mains: mains, accept: engine.acceptFlicker, decline: engine.declineFlicker)
@@ -138,7 +153,7 @@ struct CaptureView: View {
                     .buttonStyle(.bordered)
             }
             exposureButton
-                .disabled(!engine.canMeterOrLock)
+                .disabled(!engine.canTapExposure)
 
             Spacer()
 
@@ -173,6 +188,7 @@ struct CaptureView: View {
             case .ready where engine.request.type == .texture:
                 Button { engine.finish() } label: { Label("Finish", systemImage: "stop.circle") }
                     .buttonStyle(.borderedProminent).tint(.red)
+                    .disabled(engine.startFailure != nil)
             case .ready:
                 Button { engine.startRecording() } label: { Label("Record", systemImage: "record.circle") }
                     .buttonStyle(.borderedProminent).tint(.red)
@@ -185,10 +201,11 @@ struct CaptureView: View {
                     // Stops this room at once (it saves while you name the next one).
                     Button { engine.nextRoom() } label: { Label("Next room", systemImage: "door.left.hand.open") }
                         .buttonStyle(.bordered)
+                        .disabled(!engine.canContinue)
                 }
                 Button {
                     // After the last room: offer the closing lap (once; Finish on the lap just finishes).
-                    if engine.request.type == .scan { askLap = true } else { engine.finish() }
+                    if engine.canContinue { askLap = true } else { engine.finish() }
                 } label: { Label("Finish", systemImage: "stop.circle") }
                     .buttonStyle(.borderedProminent).tint(.red)
             case .closing:
@@ -261,6 +278,7 @@ struct CaptureView: View {
                     ProgressView()
                 }
                 Text(engine.progress).multilineTextAlignment(.center)
+                if engine.phase != .finished { Text("Keep the app open.").font(.caption).foregroundStyle(.secondary) }
             }
             if engine.phase == .finished {
                 Button("Done") { dismiss() }.buttonStyle(.borderedProminent)
@@ -280,14 +298,16 @@ private struct HUDView: View {
     var body: some View {
         Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 3) {
             row("Session", "\(engine.request.type.rawValue) · \(engine.request.roomName.isEmpty ? engine.request.sessionId : engine.request.roomName)")
-            row("Tracking", engine.tracking.label + (engine.interrupted ? " (interrupted)" : ""), color: trackingColor)
+            row("Tracking", engine.tracking.label + (engine.interrupted ? " (interrupted)" : engine.repositioning ? " (paused)" : ""), color: trackingColor)
             row("World map", engine.mapping)
             row("Elapsed", Self.clock(engine.elapsed) + (engine.phase == .recording || engine.recordingElapsed > 0 ? "  (rec \(Self.clock(engine.recordingElapsed)))" : ""),
                 color: engine.elapsed > 600 ? .orange : .primary)
             row("Frames", "\(engine.framesRecorded)" + (engine.framesDropped > 0 ? "  (\(engine.framesDropped) dropped)" : ""))
             row("Depth", engine.hasDepth ? "\(engine.depthFrames) · \(String(format: "%.1f", engine.depthHz)) Hz" : "no sceneDepth!",
                 color: engine.hasDepth ? .primary : .red)
-            row("Stills", "\(engine.stillCount)")
+            if engine.depthFailures > 0 { row("Not saved", "\(engine.depthFailures) depth maps", color: .red) }
+            row("Stills", "\(engine.stillCount)" + (engine.stillFailures > 0 ? "  (\(engine.stillFailures) failed)" : ""),
+                color: engine.stillFailures > 0 ? .orange : .primary)
             if let info = engine.lastStillInfo { row("Last still", info) }
             row("Anchors", "\(engine.anchorCount)")
             row("Camera", cameraText, color: engine.cameraState == .locked ? .green : (engine.cameraState == .lockLost ? .red : .primary))
@@ -521,7 +541,10 @@ private struct ClosingPanel: View {
     private func savingRow(_ step: String?) -> some View {
         HStack(spacing: 10) {
             ProgressView()
-            Text("Saving \(engine.closingLabel)… \(stepText(step))").font(.headline)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Saving \(engine.closingLabel)… \(stepText(step))").font(.headline)
+                Text("Keep the app open.").font(.caption).foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -597,7 +620,19 @@ private struct PositionStatus: View {
     }
 
     @ViewBuilder private func content(now: Date) -> some View {
-        if engine.relocalisation == .relocalising {
+        if engine.repositioning && engine.phase != .finished {
+            VStack(alignment: .leading, spacing: 6) {
+                Label("Paused: ARKit was interrupted", systemImage: "pause.circle.fill").font(.title3.bold())
+                Text("Go back to where you were and look around slowly. \(engine.phase == .recording ? "Recording continues" : "It continues") by itself once the position is found.")
+                if engine.phase == .ready {
+                    Text(engine.hasStills
+                        ? "If it isn't found, tap Finish: it keeps the stills taken so far."
+                        : "Nothing is recorded yet: if it isn't found, Discard and start again.")
+                        .font(.callout)
+                }
+            }
+            .pill(.orange)
+        } else if engine.relocalisation == .relocalising {
             let waited = Int(now.timeIntervalSince(engine.relocalisingSince ?? now))
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 10) {

@@ -63,11 +63,19 @@ final class CaptureEngine {
     private(set) var mapping = "none"
     private(set) var hasDepth = false
     private(set) var interrupted = false
+    /// After an interruption (app switch, call), until ARKit found its position again: recording and stills pause.
+    private(set) var repositioning = false
+    /// The video or frames.jsonl failed mid-recording: nothing more is saved of this session until it is closed.
+    private(set) var recordingFailure: String?
+    private(set) var depthFailures = 0
+    /// The session can't be used (a texture session without its world map): only Discard is left.
+    private(set) var startFailure: String?
     private(set) var framesRecorded = 0
     private(set) var framesDropped = 0
     private(set) var depthFrames = 0
     private(set) var depthHz = 0.0
     private(set) var stillCount = 0
+    private(set) var stillFailures = 0
     private(set) var stillBusy = false
     private(set) var lastStillInfo: String?
     private(set) var elapsed: TimeInterval = 0
@@ -125,6 +133,8 @@ final class CaptureEngine {
     /// stills without a stream, once the position is found. Stays enabled while a still is in flight: the tap
     /// then waits up to 0.5 s for it (`FrameSink.TapRequest`).
     var hasShutter: Bool { request.type == .texture }
+    /// Discard would delete photos (texture sessions stay `.ready` while shooting).
+    var hasStills: Bool { stillCount > 0 || stillBusy }
     var canStill: Bool { hasShutter && positioned && phase == .ready }
 
     /// "LED flicker likely" at Lock (sharp shutter, metered shutter a whole number of flicker periods): which
@@ -134,14 +144,18 @@ final class CaptureEngine {
     /// The session is in the project's frame and tracking: relocalised against the loaded world map (or a
     /// fresh map), and tracking normally right now. Recording and stills wait for it.
     var positioned: Bool {
-        tracking == .normal && relocalisation != .relocalising
+        tracking == .normal && relocalisation != .relocalising && !repositioning && startFailure == nil
     }
 
     var canRecord: Bool { phase == .ready && positioned }
 
     /// When relocalisation started (nil when no world map was loaded), for the "finding position" timer.
     private(set) var relocalisingSince: Date?
-    var canMeterOrLock: Bool { (phase == .ready) && camera.isAvailable }
+    var canMeterOrLock: Bool { phase == .ready && startFailure == nil && camera.isAvailable }
+    /// The exposure button: also while recording if the lock was lost (it only puts the same values back).
+    var canTapExposure: Bool { canMeterOrLock || (phase == .recording && cameraState == .lockLost && camera.isAvailable) }
+    /// The next room / lap continue this world frame: not while ARKit is looking for its position.
+    var canContinue: Bool { phase == .recording && request.type == .scan && !repositioning }
 
     /// Scan and lap sessions auto-shoot while recording (not during the doorway sweep: fast motion, blur).
     private var autoShoots: Bool { request.type == .scan || request.type == .lap }
@@ -159,6 +173,13 @@ final class CaptureEngine {
     @ObservationIgnored private var recorder: StreamRecorder?
     @ObservationIgnored private var roomSession: RoomCaptureSession?
     @ObservationIgnored private var configuration: ARWorldTrackingConfiguration?
+    /// Our configuration was applied without waiting any longer for RoomPlan's didStart: apply it again then.
+    @ObservationIgnored private var roomPlanLate = false
+    @ObservationIgnored private var backgroundTask = UIBackgroundTaskIdentifier.invalid
+    /// `FrameSink.Status.interruptions` when this session opened.
+    @ObservationIgnored private var interruptionsBefore = 0
+    /// The latest error of each source already shown in `message`, so a dismissed one stays dismissed.
+    @ObservationIgnored private var shownErrors: [ErrorSource: String] = [:]
     @ObservationIgnored private var bundle: BundleKit.Session
     @ObservationIgnored private var hudTask: Task<Void, Never>?
     @ObservationIgnored private var meterTask: Task<Void, Never>?
@@ -266,6 +287,7 @@ final class CaptureEngine {
                 }
                 guard let self, self.phase == .starting, self.configuration != nil else { return }
                 self.message = "RoomPlan did not report a start; using the ARKit configuration anyway."
+                self.roomPlanLate = true
                 self.applyConfiguration()
             }
         }
@@ -286,6 +308,12 @@ final class CaptureEngine {
                 relocalisation = .relocalising
                 relocalisingSince = .now
                 writeSessionJSON()
+            case .failure(let error) where request.type == .texture:
+                // Close-ups in a frame of their own don't line up with the scan: useless, so don't start.
+                startFailure = "Could not load the world map of \(from.id): \(error.localizedDescription). Close-ups need it to line up with the scan. Discard, then scan again or restore that session."
+                progress = ""
+                if phase == .starting { phase = .ready }  // allow Discard
+                return
             case .failure(let error):
                 message = "Could not load the world map of \(from.id): \(error.localizedDescription). Starting a new map."
             }
@@ -308,6 +336,7 @@ final class CaptureEngine {
         roomEnded = false
         roomEndedData = nil
         roomPlanActive = false
+        roomPlanLate = false
         let room = RoomCaptureSession(arSession: arSession)
         room.delegate = self
         roomSession = room
@@ -337,7 +366,9 @@ final class CaptureEngine {
     /// If something (RoomPlan) replaced the session delegate after we installed ours, take it back and
     /// forward to the replacement, so recording never silently stops.
     private func ensureDelegate() {
-        guard phase == .ready || phase == .recording, let current = arSession.delegate, current !== sink else { return }
+        guard phase == .ready || phase == .recording || phase == .closing, let current = arSession.delegate,
+            current !== sink
+        else { return }
         sink.setForward(current)
         arSession.delegate = sink
         log.info("re-installed FrameSink as ARSession delegate")
@@ -385,6 +416,11 @@ final class CaptureEngine {
     /// The exposure button: auto or locked → meter (the lock follows by itself once auto exposure settles);
     /// metering → lock now; lock lost → re-apply the same lock.
     func exposureTapped() {
+        // While recording only a lost lock is put back; never a new metering (the lock may just have come back).
+        if phase == .recording {
+            if cameraState == .lockLost { relock() }
+            return
+        }
         switch cameraState {
         case .auto, .locked: startMetering()
         case .metering: lock()
@@ -440,7 +476,10 @@ final class CaptureEngine {
         flickerPrompt = nil
         do {
             var locked = try camera.lock(mode: request.settings.shutterMode)
-            if let metered = locked.metered?.durationS, let mains = ExposurePolicy.suspectedFlicker(meteredDurationS: metered) {
+            let fps = configuration?.videoFormat.framesPerSecond
+            if let metered = locked.metered?.durationS,
+                let mains = ExposurePolicy.suspectedFlicker(meteredDurationS: metered, longestS: fps.map { 1 / Double($0) })
+            {
                 locked.flickerSuspected = mains
                 if locked.shutterMode == .sharp {
                     locked.flickerPrompt = .shown
@@ -517,6 +556,7 @@ final class CaptureEngine {
         let start = ProcessInfo.processInfo.systemUptime
         var held = 0
         while ProcessInfo.processInfo.systemUptime - start < 2 {
+            guard isCurrentLock(locked) else { return }
             if camera.holds(locked) {
                 held += 1
                 if held >= 3 && ProcessInfo.processInfo.systemUptime - start >= 0.6 { break }
@@ -526,7 +566,13 @@ final class CaptureEngine {
             }
             try? await Task.sleep(for: .milliseconds(100))
         }
+        guard isCurrentLock(locked) else { return }
         cameraState = camera.holds(locked) ? .locked : .lockLost
+    }
+
+    /// False once the user meters anew or another lock replaced `locked` (flicker prompt).
+    private func isCurrentLock(_ locked: LockedCamera) -> Bool {
+        cameraState != .metering && lockedCamera?.exposureDurationS == locked.exposureDurationS && lockedCamera?.iso == locked.iso
     }
 
     // MARK: Recording and stills
@@ -591,7 +637,7 @@ final class CaptureEngine {
         sweepStartedAt = nil
         sweepProgress = nil
         writeSessionJSON()
-        if phase == .recording && autoShoots { sink.setAutoStills(.init(trigger: trigger, stills: stills)) }
+        if phase == .recording && autoShoots && recordingFailure == nil { sink.setAutoStills(.init(trigger: trigger, stills: stills)) }
     }
 
     /// Texture sessions: a tap shoots at the first steady moment within 0.5 s, or not at all (low tone + hint):
@@ -615,7 +661,7 @@ final class CaptureEngine {
     /// The name is asked meanwhile; the next room is prepared (RoomPlan, configuration, camera relock) once this
     /// one is saved, and records only when the user taps Record, with the doorway sweep.
     func nextRoom() {
-        guard phase == .recording, request.type == .scan else { return }
+        guard canContinue else { return }
         beginClose(after: .room)
     }
 
@@ -623,7 +669,7 @@ final class CaptureEngine {
     /// Walk back through every room to the start, so the end of the recording sees what its start saw (loop
     /// closures for the pose graph).
     func startLap() {
-        guard phase == .recording, request.type == .scan else { return }
+        guard canContinue else { return }
         beginClose(after: .lap)
     }
 
@@ -673,6 +719,7 @@ final class CaptureEngine {
         }
         guard case .failed = closeStatus, closing != nil else { return }
         setStatus("Retrying…")  // synchronously: a second tap finds no .failed and does nothing
+        beginBackgroundTask()
         closeTask = Task { await runRetryable() }
     }
 
@@ -680,6 +727,7 @@ final class CaptureEngine {
     func continueAfterFailure() {
         guard case .failed = closeStatus, closing != nil else { return }
         setStatus("Saving session.json…")  // synchronously: a second tap finds no .failed and does nothing
+        beginBackgroundTask()
         closeTask = Task { await completeClose(giveUp: true) }
     }
 
@@ -700,8 +748,10 @@ final class CaptureEngine {
     }
 
     private func beginClose(after next: AfterClose) {
-        guard phase == .ready || phase == .recording else { return }
+        guard phase == .ready || phase == .recording, startFailure == nil else { return }
+        beginBackgroundTask()
         meterTask?.cancel()
+        roomPlanLate = false
         after = next
         nextRoomName = nil
         nextPrepared = false
@@ -719,9 +769,27 @@ final class CaptureEngine {
         roomSession?.stop(pauseARSession: false)  // RoomPlan stops adding the next room's walls; didEnd brings the data
         var c = Closing()
         c.neverRelocalised = relocalisation == .relocalising
+        let interruptions = sink.snapshot.interruptions - interruptionsBefore
+        if interruptions > 0 {
+            c.notes.append("ARKit interrupted \(interruptions)x (paused until the position was found again)")
+        }
         c.meshAnchors = arSession.currentFrame?.anchors.compactMap { $0 as? ARMeshAnchor } ?? []
         closing = c
         closeTask = Task { await runClose() }
+    }
+
+    /// Time to finish saving (~30 s) if the user leaves the app meanwhile; without it iOS suspends the app at once.
+    private func beginBackgroundTask() {
+        guard backgroundTask == .invalid else { return }
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Save session") { [weak self] in
+            self?.endBackgroundTask()
+        }
+    }
+
+    private func endBackgroundTask() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
     }
 
     private func setStatus(_ text: String) {
@@ -739,7 +807,7 @@ final class CaptureEngine {
             bundle.video = result.video
             bundle.depth = result.depth
             frames = result.frames
-            if let failure = result.failure { c.notes.append("stream: \(failure)") }
+            c.notes += result.warnings
             if result.frames == 0 { c.notes.append("no stream frames recorded") }
         }
         // After the queued frames drained (up to 8 were still pending at the tap: scan 5's counts were 4-12 low).
@@ -801,6 +869,7 @@ final class CaptureEngine {
         } else {
             closeStatus = .failed(c.pending.compactMap { c.errors[$0] })
             progress = ""
+            endBackgroundTask()  // waits for the user now
         }
     }
 
@@ -843,6 +912,7 @@ final class CaptureEngine {
             // Nothing else to retry: the message banner says so. The folder has everything else.
             c.notes.append("session.json not updated")
         }
+        endBackgroundTask()
         let warnings = c.notes
 
         switch after {
@@ -865,6 +935,7 @@ final class CaptureEngine {
     /// Stops ARKit (and a RoomPlan session prepared for a next room) and ends the capture.
     private func stopAll() {
         closeTask = nil
+        defer { endBackgroundTask() }
         roomSession?.stop(pauseARSession: true)
         roomSession = nil
         arSession.pause()
@@ -884,6 +955,9 @@ final class CaptureEngine {
             closeStatus = .preparing(type == .lap ? "Preparing the closing lap…" : "Preparing the next room…")
             progress = ""
         }
+        // Interrupted while saving: a configuration run now (RoomPlan's or ours) could settle in a new world frame.
+        await waitWhileRepositioning { self.phase == .closing && self.after == next }
+        guard phase == .closing, after == next else { return }
         trigger.reset()
         relocalisation = .notRequested
         roomSummary = nil
@@ -894,6 +968,7 @@ final class CaptureEngine {
             runRoomPlan()
             let deadline = Date.now.addingTimeInterval(8)
             while !roomPlanActive && Date.now < deadline { try? await Task.sleep(for: .milliseconds(50)) }
+            if !roomPlanActive && phase == .closing && after == next { roomPlanLate = true }
         } else {
             if let room = roomSession {  // prepared for a room, then switched to the lap: drop it
                 roomSession = nil
@@ -902,6 +977,7 @@ final class CaptureEngine {
             sink.setForward(nil)  // the previous room's RoomPlan has stopped
             configuration?.planeDetection = []  // planes are only for RoomPlan; less heat on the lap
         }
+        await waitWhileRepositioning { self.phase == .closing && self.after == next }
         guard phase == .closing, after == next else { return }  // finished or switched meanwhile
         applyConfiguration()
         await relockAfterConfiguration()
@@ -909,6 +985,14 @@ final class CaptureEngine {
         nextPrepared = true
         if closing == nil { closeStatus = .ready }
         openNextIfReady()
+    }
+
+    /// Until ARKit found its position after an interruption, or `wanted` turns false.
+    private func waitWhileRepositioning(_ wanted: () -> Bool) async {
+        while sink.snapshot.repositioning && wanted() {
+            ensureDelegate()  // without frames it would never end
+            try? await Task.sleep(for: .milliseconds(100))
+        }
     }
 
     /// Opens the next session (folder, session.json) once it is prepared and, for a room, named. Recording then
@@ -945,6 +1029,10 @@ final class CaptureEngine {
         framesRecorded = 0
         framesDropped = 0
         depthFrames = 0
+        depthFailures = 0
+        shownErrors[.depth] = nil
+        recordingFailure = nil
+        interruptionsBefore = sink.snapshot.interruptions
         depthWindow = []
         maxThermal = thermal
         writeSessionJSON()
@@ -1002,6 +1090,8 @@ final class CaptureEngine {
 
     /// Fetches and archives ARKit's world map, writes it (off the main thread) and returns our anchors in it.
     private func saveWorldMap() async throws -> [AnchorLog.Snapshot] {
+        // A map saved now could be in another frame than this session's poses.
+        if sink.snapshot.repositioning { throw WorldMapError.repositioning }
         let session = arSession
         // ARKit has no timeout of its own: give up after 30 s (Retry / Continue anyway then appear).
         let saved: WorldMapIO.Saved = try await withCheckedThrowingContinuation { cont in
@@ -1062,10 +1152,33 @@ final class CaptureEngine {
     private func isCurrent(_ id: ObjectIdentifier) -> Bool { roomSession.map(ObjectIdentifier.init) == id }
 
     fileprivate func roomPlanDidStart(_ id: ObjectIdentifier) {
-        guard isCurrent(id) else { return }
+        guard isCurrent(id) else {
+            // Dropped for the lap before it started: it may still have replaced our configuration.
+            if roomSession == nil && (request.type == .lap || after == .lap) { Task { await reapplyConfiguration { true } } }
+            return
+        }
         roomPlanActive = true
         startup.mark("roomplan")
-        if phase == .starting && configuration != nil { applyConfiguration() }
+        if phase == .starting && configuration != nil {
+            applyConfiguration()
+        } else if roomPlanLate {
+            Task {
+                await reapplyConfiguration { self.roomPlanLate && self.isCurrent(id) }
+                if isCurrent(id) { roomPlanLate = false }
+            }
+        }
+    }
+
+    /// RoomPlan started late and replaced the configuration we applied without it: put ours back, or the room is
+    /// recorded without depth. `wanted`: false once that session is closed.
+    private func reapplyConfiguration(_ wanted: () -> Bool) async {
+        func current() -> Bool { (phase == .ready || phase == .recording || phase == .closing) && wanted() }
+        await waitWhileRepositioning(current)
+        guard current() else { return }
+        log.info("RoomPlan started late; configuration applied again")
+        if relocalisation != .relocalising { configuration?.initialWorldMap = nil }  // already in the map's frame
+        applyConfiguration()
+        await relockAfterConfiguration()
     }
 
     fileprivate func roomPlanDidEnd(_ id: ObjectIdentifier, _ data: CapturedRoomData?, error: String?) {
@@ -1127,15 +1240,42 @@ final class CaptureEngine {
         if self[keyPath: keyPath] != value { self[keyPath: keyPath] = value }
     }
 
+    private enum ErrorSource: Hashable { case arkit, depth, stills }
+
+    /// Shows an error that stays set at its source once: when no other message is up, and not again after the user
+    /// closed it. `key`: what counts as the same error (still and depth errors name the file, so each differs;
+    /// they show once per session, and the HUD counts them).
+    private func show(_ text: String?, from source: ErrorSource, key: String? = nil) {
+        guard let text else {
+            shownErrors[source] = nil
+            return
+        }
+        guard message == nil, shownErrors[source] != key ?? text else { return }
+        shownErrors[source] = key ?? text
+        message = text
+    }
+
+    /// Stops the pretence of recording: a red panel (not a banner another message can hide), no more stills or
+    /// anchors. What was saved so far is kept when the user closes the session (Next room, Finish).
+    private func recordingFailed(_ failure: String) {
+        recordingFailure = failure
+        endSweep()
+        sink.setRecorder(nil, smoothedDepth: false)
+        sink.setAutoStills(nil)
+        anchorLog.stopTicks()
+        sounds.play(.tapMissed)
+    }
+
     private func refreshHUD(slow: Bool) {
         let s = sink.snapshot
         update(\.tracking, s.tracking)
         update(\.mapping, s.mapping)
         update(\.hasDepth, s.hasDepth)
         update(\.interrupted, s.interrupted)
+        update(\.repositioning, s.repositioning)
         if s.lastT > 0 { startup.mark("first frame") }
         if s.tracking == .normal { startup.mark("tracking") }
-        if let error = s.error, message == nil { message = "ARKit: \(error)" }
+        show(s.error.map { "ARKit: \($0)" }, from: .arkit)
         // Only after our configuration (with initialWorldMap) ran and ARKit reported relocalising: before
         // that, tracking can be normal against RoomPlan's own fresh map.
         if relocalisation == .relocalising && s.sawRelocalizing && s.tracking == .normal {
@@ -1156,14 +1296,16 @@ final class CaptureEngine {
             update(\.framesRecorded, r.frames)
             update(\.framesDropped, r.dropped)
             update(\.depthFrames, r.depthFrames)
-            if let failure = r.failure, message == nil { message = "Recording: \(failure)" }
+            update(\.depthFailures, r.depthFailures)
+            show(r.depthError.map { "Depth maps are not being saved: \($0)" }, from: .depth, key: "depth")
+            if let failure = r.failure, phase == .recording, recordingFailure == nil { recordingFailed(failure) }
             depthWindow.append((now, r.depthFrames))
             depthWindow.removeAll { now.timeIntervalSince($0.time) > 2 }
             if let first = depthWindow.first, now.timeIntervalSince(first.time) > 0.5 {
                 update(\.depthHz, (Double(r.depthFrames - first.count) / now.timeIntervalSince(first.time) * 10).rounded() / 10)
             }
         }
-        if let started = recordingStartedAt, phase == .recording {
+        if let started = recordingStartedAt, phase == .recording, recordingFailure == nil {
             update(\.recordingElapsed, now.timeIntervalSince(started).rounded(.down))
         }
         // "Turn slower" also as a sound (the hint is easy to miss while looking at the room): on each onset, at
@@ -1180,13 +1322,21 @@ final class CaptureEngine {
         if let latency = st.lastLatency {
             update(\.lastStillInfo, "\(Int(latency * 1000)) ms, depth \(st.lastHadDepth == true ? "yes" : "no")")
         }
-        if let e = st.lastError, message == nil { message = e }
+        update(\.stillFailures, st.failures)
+        show(st.lastError, from: .stills, key: "stills")
 
         // ARKit reset the lock (a configuration re-run): put the same values back at once; only if that fails does
         // the orange Relock appear.
         if cameraState == .locked && !camera.isStillLocked, let locked = lockedCamera {
             lockResets += 1
             if (try? camera.relock(locked)) == nil { cameraState = .lockLost }
+        } else if cameraState == .lockLost, phase == .ready || phase == .recording, let locked = lockedCamera {
+            // Keep trying (every 2 s); the orange Relock stays until it holds.
+            if camera.holds(locked) {
+                cameraState = .locked
+            } else if slow {
+                try? camera.relock(locked)
+            }
         }
         if slow {
             update(\.thermal, ProcessInfo.processInfo.thermalState)
