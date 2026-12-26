@@ -23,7 +23,7 @@ a [Modal](https://modal.com/docs/guide) account; the `modal` CLI comes with the 
 once with `uv run --project trainer modal setup`.
 
 ```sh
-just install    # pipeline (Python 3.14, Open3D 0.20, Pydantic 2.13), trainer (Python 3.12, torch), viewer
+just install    # pipeline (Python 3.14, Open3D 0.20, Pydantic 2.14), trainer (Python 3.12, torch), viewer
 just            # list the commands
 just status     # config, tools, stage state
 ```

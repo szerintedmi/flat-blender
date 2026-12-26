@@ -16,10 +16,6 @@ dependencies = [
     "typer>=0.27",
 ]
 
-[project.optional-dependencies]
-# Phase 5 (registration, bundle adjustment). Not needed for phases 0-2.
-ml = ["kornia>=0.8.3", "pycolmap>=4.2", "torch>=2.14"]
-
 [project.scripts]
 scanmodel = "scanmodel.cli:app"
 
