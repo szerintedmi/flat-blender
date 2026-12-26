@@ -18,13 +18,15 @@ final class StillTrigger: @unchecked Sendable {
     private var recent: [(t: TimeInterval, pose: simd_float4x4)] = []
     private var shots: [simd_float4x4] = []
     private var lastShot: TimeInterval = -.infinity
+    private var failures = 0  // stills failed in a row: retries slow down (0.8 s doubling to 25.6 s)
 
-    /// Returns true if a still should be shot now. The caller reports an accepted shot with `note`.
+    /// Returns true if a still should be shot now. The caller reports the request with
+    /// `requested` and, once the still is saved, its pose with `note`.
     func consider(t: TimeInterval, pose: simd_float4x4) -> Bool {
         lock.withLock {
             recent.append((t, pose))
             recent.removeAll { t - $0.t > Self.window * 2 }
-            guard t - lastShot >= Self.minInterval,
+            guard t - lastShot >= Self.minInterval * pow(2, Double(min(failures, 5))),
                 let old = recent.first(where: { t - $0.t >= Self.window }), t > old.t
             else { return false }
             let dt = t - old.t
@@ -37,12 +39,22 @@ final class StillTrigger: @unchecked Sendable {
         }
     }
 
-    /// Records a still taken at `pose`.
-    func note(t: TimeInterval?, pose: simd_float4x4) {
+    /// A still was requested at `t`: starts the minimum interval (also before a retry, if it fails).
+    func requested(t: TimeInterval) {
+        lock.withLock { lastShot = t }
+    }
+
+    /// Records a still saved at `pose`: its view is covered.
+    func note(pose: simd_float4x4) {
         lock.withLock {
             shots.append(pose)
-            if let t { lastShot = t }
+            failures = 0
         }
+    }
+
+    /// The requested still could not be captured or saved.
+    func failed() {
+        lock.withLock { failures += 1 }
     }
 
     func reset() {
@@ -50,6 +62,7 @@ final class StillTrigger: @unchecked Sendable {
             recent = []
             shots = []
             lastShot = -.infinity
+            failures = 0
         }
     }
 

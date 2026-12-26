@@ -59,6 +59,7 @@ struct ProjectDetailView: View {
         .sheet(isPresented: $showingNewSession) {
             NewSessionView(project: project, latestMap: store.latestWorldMapSession(in: project)) { request in
                 showingNewSession = false
+                if exporting == nil { SessionExporter.cleanUp() }  // the recording needs the space
                 capture = ActiveCapture(engine: CaptureEngine(request: request))
             }
         }
@@ -66,7 +67,8 @@ struct ProjectDetailView: View {
             CaptureView(engine: active.engine)
         }
         .sheet(item: $shareItem) { item in
-            ShareSheet(items: [item.url])
+            // Up to 15 GB for a whole project: free it as soon as it is shared.
+            ShareSheet(items: [item.url]) { SessionExporter.cleanUp() }
         }
         .confirmationDialog(
             "Delete session \(pendingDelete?.id ?? "")?", isPresented: .constant(pendingDelete != nil),

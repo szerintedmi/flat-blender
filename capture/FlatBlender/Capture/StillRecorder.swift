@@ -18,6 +18,7 @@ final class StillRecorder: @unchecked Sendable {
     struct Stats: Sendable {
         var count = 0
         var busy = false
+        var failures = 0
         var lastError: String?
         // Phase-0 spike aids: request-to-frame latency, and whether the high-res frame carried sceneDepth.
         var lastLatency: TimeInterval?
@@ -77,8 +78,8 @@ final class StillRecorder: @unchecked Sendable {
     }
 
     /// Requests one high-resolution frame; false (nothing happens) while another still is in flight (only one
-    /// high-res buffer is held at a time). With `trigger`, the shot is noted there at once (`pose`, the frame's
-    /// at the request; `t` for auto stills' minimum interval).
+    /// high-res buffer is held at a time). With `trigger`, `t` starts the minimum interval at once, and `pose` (the frame's at the
+    /// request) counts as covered only once the still is saved, so a failed one is tried again.
     ///
     /// Nonisolated on purpose: the completion closure is then not main-actor isolated, so ARKit may call it
     /// on any queue without tripping Swift's isolation checks.
@@ -94,12 +95,14 @@ final class StillRecorder: @unchecked Sendable {
             return nextId
         }
         guard let id else { return false }
-        if let pose { trigger?.note(t: t, pose: pose) }
+        if let t { trigger?.requested(t: t) }
 
         let requested = Date.now
         session.captureHighResolutionFrame { [self] frame, error in
             guard let frame else {
-                finishOne(error: "high-res capture failed: \(error?.localizedDescription ?? "no frame")")
+                fail("high-res capture failed: \(error?.localizedDescription ?? "no frame")")
+                trigger?.failed()
+                lock.withLock { stats.busy = false }
                 return
             }
             let latency = Date.now.timeIntervalSince(requested)
@@ -121,15 +124,19 @@ final class StillRecorder: @unchecked Sendable {
             lock.withLock { onShot }?(source)
             let pixels = Handoff(value: frame.capturedImage)
             queue.async { [self] in
-                write(id: id, source: source, meta: meta, motion: stillMotion, pixels: pixels.value, stream: stream)
+                let saved = write(
+                    id: id, source: source, meta: meta, motion: stillMotion, pixels: pixels.value, stream: stream)
+                if !saved { trigger?.failed() } else if let pose { trigger?.note(pose: pose) }
+                lock.withLock { stats.busy = false }
             }
         }
         return true
     }
 
+    /// True if the still and its line were written. The caller ends the still in flight.
     private func write(
         id: Int, source: StillSource, meta: Meta, motion: StillMotion?, pixels: CVPixelBuffer, stream: StreamRecorder?
-    ) {
+    ) -> Bool {
         do {
             if lines == nil { lines = try JSONLWriter(url: dir.appending(path: BundleLayout.stillsFile)) }
             let file = BundleLayout.stillPath(id: id)
@@ -152,22 +159,19 @@ final class StillRecorder: @unchecked Sendable {
                 exposure: meta.exposure, whiteBalance: meta.whiteBalance, nearestFrame: stream?.nearestFrame(to: meta.t),
                 gravity: meta.gravity, motion: motion)
             try lines?.append(still)
-            release { $0.count += 1 }
+            lock.withLock { stats.count += 1 }
+            return true
         } catch {
-            finishOne(error: "still \(id): \(error.localizedDescription)")
+            fail("still \(id): \(error.localizedDescription)")
+            return false
         }
     }
 
-    private func finishOne(error: String) {
+    private func fail(_ error: String) {
         log.error("\(error)")
-        release { $0.lastError = error }
-    }
-
-    /// Ends the still in flight (updating its stats).
-    private func release(_ update: (inout Stats) -> Void) {
         lock.withLock {
-            update(&stats)
-            stats.busy = false
+            stats.failures += 1
+            stats.lastError = error
         }
     }
 

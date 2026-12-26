@@ -20,6 +20,10 @@ final class FrameSink: NSObject, ARSessionDelegate, @unchecked Sendable {
         var pose: simd_float4x4?  // the latest camera pose while tracking is normal (doorway sweep guidance)
         var lastT: TimeInterval = 0
         var interrupted = false
+        var interruptions = 0  // since the sink was made
+        /// From an interruption until ARKit has found its position again: poses may be in another world frame, so
+        /// nothing is recorded, shot or anchored.
+        var repositioning = false
         var sawRelocalizing = false  // since the last resetRelocalisation()
         var error: String?
     }
@@ -31,6 +35,7 @@ final class FrameSink: NSObject, ARSessionDelegate, @unchecked Sendable {
     private var autoStills: AutoStills?
     private var tap: TapRequest?
     private var tapCount = 0
+    private var normalSince: TimeInterval?  // while repositioning: tracking normal without a break since
     private weak var forward: (any ARSessionDelegate)?
     private let copier = PixelBufferCopier()  // delegate queue only
 
@@ -123,15 +128,20 @@ final class FrameSink: NSObject, ARSessionDelegate, @unchecked Sendable {
 
     private func handle(_ frame: ARFrame, session: ARSession) {
         let cam = frame.camera
-        let tracking = BundleKit.TrackingState(cam.trackingState)
-        let (recorder, smoothed, auto) = lock.withLock { () -> (StreamRecorder?, Bool, AutoStills?) in
+        let reported = BundleKit.TrackingState(cam.trackingState)
+        let (recorder, smoothed, auto, tracking) = lock.withLock {
+            () -> (StreamRecorder?, Bool, AutoStills?, BundleKit.TrackingState) in
+            let repositioning = stillRepositioning(tracking: reported, t: frame.timestamp)
+            // "Normal" isn't trusted yet right after an interruption.
+            let tracking = repositioning && reported == .normal ? .limitedRelocalizing : reported
             status.tracking = tracking
             status.mapping = frame.worldMappingStatus.label
-            status.sawRelocalizing = status.sawRelocalizing || tracking == .limitedRelocalizing
+            // Only what ARKit reported: this opens the gate for a loaded world map.
+            status.sawRelocalizing = status.sawRelocalizing || reported == .limitedRelocalizing
             status.pose = tracking == .normal ? cam.transform : nil
             status.hasDepth = frame.sceneDepth != nil
             status.lastT = frame.timestamp
-            return (self.recorder, smoothedDepth, autoStills)
+            return (repositioning ? nil : self.recorder, smoothedDepth, autoStills, tracking)
         }
 
         if tracking == .normal {
@@ -174,6 +184,24 @@ final class FrameSink: NSObject, ARSessionDelegate, @unchecked Sendable {
                 tracking: tracking, exposure: cam.bundleExposure(iso: camera.iso), pixels: pixels, depth: depth))
     }
 
+    /// After an interruption ARKit relocalises (`sessionShouldAttemptRelocalization`). It counts as done once
+    /// tracking was normal for `repositionedAfter` without a break: the first frames back may still say normal.
+    /// Call with `lock` held.
+    private func stillRepositioning(tracking: BundleKit.TrackingState, t: TimeInterval) -> Bool {
+        guard status.repositioning else { return false }
+        status.interrupted = false  // frames arrive again, even if the "ended" callback went elsewhere
+        guard tracking == .normal else {
+            normalSince = nil
+            return true
+        }
+        let since = normalSince ?? t
+        normalSince = since
+        if t - since >= Self.repositionedAfter { status.repositioning = false }
+        return status.repositioning
+    }
+
+    static let repositionedAfter: TimeInterval = 0.5
+
     /// Shoots or drops the waiting tap (see `TapRequest`).
     private func handleTap(frame: ARFrame, tracking: BundleKit.TrackingState, session: ARSession) {
         let t = frame.timestamp
@@ -212,14 +240,26 @@ final class FrameSink: NSObject, ARSessionDelegate, @unchecked Sendable {
     }
 
     func sessionWasInterrupted(_ session: ARSession) {
-        lock.withLock { status.interrupted = true }
+        lock.withLock {
+            status.interrupted = true
+            status.interruptions += 1
+            status.repositioning = true
+            normalSince = nil
+        }
         forwardTarget?.sessionWasInterrupted?(session)
     }
 
     func sessionInterruptionEnded(_ session: ARSession) {
-        lock.withLock { status.interrupted = false }
+        lock.withLock { () -> StreamRecorder? in
+            status.interrupted = false
+            return recorder
+        }?.checkWriter()
         forwardTarget?.sessionInterruptionEnded?(session)
     }
+
+    /// Without this ARKit carries on after an interruption from wherever the iPad is by then, with every later pose
+    /// offset from the earlier ones. Ours to answer, also when RoomPlan has a delegate.
+    func sessionShouldAttemptRelocalization(_ session: ARSession) -> Bool { true }
 
     func session(_ session: ARSession, didAdd anchors: [ARAnchor]) {
         forwardTarget?.session?(session, didAdd: anchors)

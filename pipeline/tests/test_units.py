@@ -413,3 +413,117 @@ def test_ingest_drops_excursions_and_override_ranges(tmp_path: Path) -> None:
     assert report.counts["excursion_frames"] == 16 and report.counts["pose_jumps"] == 0
     posed, posed_stills = posed_images(bundle, dropped=report.dropped)
     assert len(posed) == n - 16 and [s.id for s in posed_stills] == [f"{bundle.id}/s1"]
+
+
+def test_ingest_keeps_a_recording_cut_off_by_a_crash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The app died mid-recording: video.mov ends at its last fragment, frames.jsonl a second or two later, in
+    the middle of a line."""
+    import cv2
+
+    from scanmodel.io import VideoReader
+    from scanmodel.stages.ingest import check_bundle
+
+    d = synth.write_one_session(tmp_path)  # 240 frames
+    writer = cv2.VideoWriter(str(d / b.VIDEO_FILE), cv2.VideoWriter.fourcc(*"mp4v"), 10.0, (64, 48))
+    for _ in range(100):
+        writer.write(np.zeros((48, 64, 3), np.uint8))
+    writer.release()
+
+    session = b.Session.model_validate_json((d / b.SESSION_FILE).read_text())
+
+    def save(**changes: object) -> None:
+        s = session.model_copy(update=changes)
+        (d / b.SESSION_FILE).write_text(s.model_dump_json(exclude_none=True))
+
+    # Finished normally: the same mismatch means the indices can't be trusted.
+    save(ended_at=session.started_at, notes="")
+    report, bundle = check_bundle(d)
+    assert bundle is None and any("beyond video length 100" in e for e in report.errors), report.errors
+
+    save(ended_at=session.started_at, notes="rec 0:12; stream: video writer: disk full")
+    report, bundle = check_bundle(d)
+    assert report.ok and bundle is not None and len(bundle.frames) == 100
+
+    save(ended_at=None, notes="")
+    with (d / b.FRAMES_FILE).open("a") as f:
+        f.write('{"idx": 240, "t": 1')
+    report, bundle = check_bundle(d)
+    assert report.ok and bundle is not None
+    assert [f.idx for f in bundle.frames] == list(range(100))
+    assert any("last 140 frames left out" in w for w in report.warnings), report.warnings
+    assert any("cut off, left out" in w for w in report.warnings), report.warnings
+
+    # A fragmented movie's header may count its first fragment only: the frames are counted by reading them.
+    monkeypatch.setattr(VideoReader, "frame_count", lambda _: 20)
+    report, bundle = check_bundle(d)
+    assert bundle is not None and len(bundle.frames) == 100
+
+    # Cut before anything playable: an error for this session, not an exception for the project.
+    (d / b.VIDEO_FILE).write_bytes(b"\0" * 100)
+    report, bundle = check_bundle(d)
+    assert bundle is None and any("can't be read" in e for e in report.errors), report.errors
+
+
+def test_every_raw_reader_leaves_out_a_cut_off_last_line(tmp_path: Path) -> None:
+    """What ingest accepts, the later stages that reread the raw files (align, splat) must accept too."""
+    from scanmodel.align import anchor_moves
+    from scanmodel.io import load_bundle, read_raw_jsonl
+    from scanmodel.stages.ingest import check_bundle
+
+    d = synth.write_one_session(tmp_path)
+    ev = b.AnchorEvent.model_validate(
+        {"t": 1.0, "id": "a", "name": "s/a", "event": "add", "transform": to_mat4(np.eye(4))}
+    ).model_dump_json()
+    (d / b.ANCHORS_FILE).write_text(ev + "\n" + ev.replace('"add"', '"final"') + "\n" + ev[:-20])
+    stills = (d / b.STILLS_FILE).read_text()
+    first = stills.splitlines()[0]
+    (d / b.STILLS_FILE).write_text(stills + first[:40])
+
+    report, bundle = check_bundle(d)
+    assert report.ok and bundle is not None, report.errors
+    assert sum("cut off, left out" in w for w in report.warnings) == 2, report.warnings
+    n = len(stills.splitlines())
+    assert len(read_raw_jsonl(d / b.STILLS_FILE, b.Still)) == len(load_bundle(d).stills) == n
+    assert len(anchor_moves([(d, np.eye(4))])[0]) == 1
+
+
+def test_a_line_cut_anywhere_is_cut_off(tmp_path: Path) -> None:
+    from scanmodel.io import iter_raw_lines
+
+    line = '{"a":-1.5e-3,"b":[true,null,{"c":"x\\u00e9\\n é"}],"d":0.25}'.encode()
+    path = tmp_path / "x.jsonl"
+    for i in range(1, len(line)):
+        path.write_bytes(b"{}\n" + line[:i])
+        cut: list[int] = []
+        assert [n for n, _ in iter_raw_lines(path, cut.append)] == [1] and cut == [2], line[:i]
+    path.write_bytes(b"{}\n" + line)  # whole, only the newline is missing
+    assert [n for n, _ in iter_raw_lines(path)] == [1, 2]
+
+
+def test_ingest_reports_an_invalid_last_line_without_newline(tmp_path: Path) -> None:
+    """Only an incomplete record is a cut-off one; a complete or malformed one is an error, newline or not."""
+    from scanmodel.io import iter_raw_lines
+    from scanmodel.stages.ingest import check_bundle
+
+    path = tmp_path / "x.jsonl"
+    for bad in (
+        b'{"idx": 240}',  # complete, but no valid frame
+        b'{"idx": 240, oops',
+        b"nonsense",
+        b'{"idx": 240 "t": 1.0}',  # missing comma
+        b'{"idx": 240 "t": 1.0',  # missing comma, and no end
+        b'{"idx": 240, "t": 1.0} trailing',
+        b'{"idx": 240, "t": 1.0}}',
+        b'{"idx": 240\xff',
+    ):
+        path.write_bytes(b"{}\n" + bad)
+        cut: list[int] = []
+        assert [n for n, _ in iter_raw_lines(path, cut.append)] == [1, 2] and not cut, bad
+
+    # The same damage to a real record: 240 frames must not quietly become 239.
+    d = synth.write_one_session(tmp_path)
+    *head, record = (d / b.FRAMES_FILE).read_bytes().splitlines()
+    for bad in (record.replace(b",", b" ", 1), record + b" trailing", record[:-1] + b"\xff"):
+        (d / b.FRAMES_FILE).write_bytes(b"\n".join([*head, bad]))
+        report, bundle = check_bundle(d)
+        assert bundle is None and any("frames.jsonl:240" in e for e in report.errors), report.errors

@@ -52,7 +52,7 @@ from ..cache import console
 from ..config import from_repo, rel
 from ..depthviews import write_views
 from ..geom import GL_CV, is_rigid
-from ..io import VideoReader, read_jsonl
+from ..io import VideoReader, read_jsonl, read_raw_jsonl
 from ..models import bundle as b
 from ..models.bundle import Intrinsics
 from ..models.common import F64, mat
@@ -567,7 +567,7 @@ def export(
         }
 
     # Stills (P6 a2): sharpness at the training size, compared with the room and the video around them.
-    raw_stills = {sid: {st.id: st for st in read_jsonl(raw[sid] / b.STILLS_FILE, b.Still)} for sid in raw}
+    raw_stills = {sid: {st.id: st for st in read_raw_jsonl(raw[sid] / b.STILLS_FILE, b.Still)} for sid in raw}
     still_sharp: dict[str, float] = {}
     for im in stills:
         img = cv2.imread(str(raw[im.session] / im.file))

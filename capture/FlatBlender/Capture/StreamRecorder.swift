@@ -27,18 +27,21 @@ final class StreamRecorder: @unchecked Sendable {
     }
 
     struct Stats: Sendable {
-        var frames = 0  // lines in frames.jsonl == frames in video.mov
+        var frames = 0  // lines in frames.jsonl (== frames in video.mov, unless a line failed)
         var depthFrames = 0
         var dropped = 0
         var pending = 0
-        var failure: String?
+        var depthFailures = 0  // depth / confidence PNGs that could not be written
+        var depthError: String?  // the latest of those
+        var lineFailures = 0  // frames.jsonl lines that could not be encoded (non-finite pose)
+        var failure: String?  // recording stopped: no more frames are taken
     }
 
     struct Result: Sendable {
         var frames: Int
         var video: VideoFormat?
         var depth: DepthFormat?
-        var failure: String?
+        var warnings: [String] = []  // what is missing, for the session notes
     }
 
     /// Frames copied but not yet appended to the video. Each holds one ~4.1 MB YUV copy (1920×1440 4:2:0),
@@ -74,6 +77,7 @@ final class StreamRecorder: @unchecked Sendable {
 
     // Confined to `linesQueue`.
     private var frameLines: JSONLWriter?
+    private var linesBroken = false  // a write failed: nothing more goes into frames.jsonl
     private var depthSize: (width: Int, height: Int)?
 
     init(dir: URL, depthEvery: Int, nominalFPS: Double, smoothedDepth: Bool, timings: CaptureTimings? = nil) {
@@ -117,6 +121,15 @@ final class StreamRecorder: @unchecked Sendable {
                 process(job)
             }
             lock.withLock { stats.pending -= 1 }
+        }
+    }
+
+    /// After an interruption: iOS may have ended the encoder in the background. Says so at once, not at the next
+    /// recorded frame (which waits for the position).
+    func checkWriter() {
+        queue.async { [self] in
+            guard !finalizing, let writer, writer.status != .writing else { return }
+            fail("video writer: \(writer.error?.localizedDescription ?? "status \(writer.status.rawValue)")")
         }
     }
 
@@ -178,6 +191,7 @@ final class StreamRecorder: @unchecked Sendable {
     // MARK: Lines queue
 
     private func writeLine(_ job: Line) {
+        guard !linesBroken else { return }
         let idx = job.idx
         var depthPath: String?
         var confPath: String?
@@ -195,6 +209,10 @@ final class StreamRecorder: @unchecked Sendable {
                     if depthSize == nil { depthSize = (d.width, d.height) }
                 } catch {
                     log.error("depth \(idx): \(error.localizedDescription)")
+                    lock.withLock {
+                        stats.depthFailures += 1
+                        stats.depthError = error.localizedDescription
+                    }
                 }
             }
             if let timings { timings.measure(timings.depthPNG, "depth png", encode) } else { encode() }
@@ -206,14 +224,19 @@ final class StreamRecorder: @unchecked Sendable {
         do {
             if frameLines == nil { frameLines = try JSONLWriter(url: dir.appending(path: BundleLayout.framesFile)) }
             try frameLines?.append(frame)
+        } catch is EncodingError {
+            // A non-finite pose. The frame stays in video.mov; ingest tolerates a gap in idx.
+            log.error("frames.jsonl line \(idx): not encodable")
+            lock.withLock { stats.lineFailures += 1 }
+            return
         } catch {
-            // Only possible for a non-finite pose (or an unwritable folder). The frame stays in video.mov; ingest
-            // tolerates a gap in idx.
-            log.error("frames.jsonl line \(idx): \(error.localizedDescription)")
+            // Disk full or unwritable folder: frames without poses are useless, and a line may be half written.
+            linesBroken = true
+            return fail("frames.jsonl: \(error.localizedDescription)")
         }
 
         lock.withLock {
-            stats.frames = idx + 1
+            stats.frames += 1
             if depthPath != nil { stats.depthFrames += 1 }
             recent.append((job.t, idx))
             if recent.count > 900 { recent.removeFirst(recent.count - 600) }
@@ -278,6 +301,11 @@ final class StreamRecorder: @unchecked Sendable {
                     cont.resume(returning: format)
                     return
                 }
+                guard writer.status == .writing else {  // failed earlier: finishing it would raise an exception
+                    fail("video writer: \(writer.error?.localizedDescription ?? "status \(writer.status.rawValue)")")
+                    cont.resume(returning: format)
+                    return
+                }
                 input.markAsFinished()
                 writer.finishWriting { [self] in
                     queue.async { [self] in
@@ -295,10 +323,16 @@ final class StreamRecorder: @unchecked Sendable {
                 try? frameLines?.close()
                 frameLines = nil
                 let s = snapshot
+                var warnings: [String] = []
+                if let failure = s.failure { warnings.append("stream: \(failure)") }
+                if s.depthFailures > 0 {
+                    warnings.append("\(s.depthFailures) depth maps not saved (\(s.depthError ?? "unknown error"))")
+                }
+                if s.lineFailures > 0 { warnings.append("\(s.lineFailures) frames without a pose line") }
                 cont.resume(returning: Result(
                     frames: s.frames, video: video,
                     depth: depthSize.map { DepthFormat(width: $0.width, height: $0.height, smoothed: smoothedDepth) },
-                    failure: s.failure))
+                    warnings: warnings))
             }
         }
     }
