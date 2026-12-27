@@ -1,0 +1,67 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Weekly PRs: one for everything minor, one per major. Releases wait 7 days, security fixes don't. Never automerged: there is no CI, so run `just check` on the branch first.",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests",
+    "group:allNonMajor"
+  ],
+  "schedule": [
+    "before 6am on monday"
+  ],
+  "minimumReleaseAge": "7 days",
+  "rebaseWhen": "conflicted",
+  "rangeStrategy": "bump",
+  "automerge": false,
+  "vulnerabilityAlerts": {
+    "schedule": [
+      "at any time"
+    ],
+    "minimumReleaseAge": null
+  },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "uv in the trainer image, the same version as mise.toml",
+      "managerFilePatterns": [
+        "/^trainer/Dockerfile$/"
+      ],
+      "matchStrings": [
+        "astral\\.sh/uv/(?<currentValue>[0-9.]+)/install\\.sh"
+      ],
+      "depNameTemplate": "uv",
+      "packageNameTemplate": "astral-sh/uv",
+      "datasourceTemplate": "github-releases"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Python: move the lockfile, keep the ranges in pyproject.toml",
+      "matchManagers": [
+        "pep621"
+      ],
+      "rangeStrategy": "update-lockfile"
+    },
+    {
+      "description": "The Python versions are chosen by hand (gtsam, Open3D and torch wheels)",
+      "matchManagers": [
+        "pep621"
+      ],
+      "matchDepNames": [
+        "python"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Tied together by hand: gsplat's commit, the torch it builds against and the CUDA 12.8 image and wheels",
+      "matchPackageNames": [
+        "torch",
+        "torchvision",
+        "gsplat",
+        "https://github.com/nerfstudio-project/gsplat",
+        "nvidia/cuda"
+      ],
+      "enabled": false
+    }
+  ]
+}
